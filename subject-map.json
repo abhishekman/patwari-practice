@@ -1,0 +1,9 @@
+[
+  { "from": 1, "to": 245, "subject": "general-knowledge" },
+  { "from": 246, "to": 429, "subject": "hp-general-knowledge" },
+  { "from": 430, "to": 951, "subject": "general-knowledge" },
+  { "from": 952, "to": 1251, "subject": "english" },
+  { "from": 1252, "to": 2200, "subject": "mathematics" },
+  { "from": 2201, "to": 2363, "subject": "reasoning" },
+  { "from": 2364, "to": 2516, "subject": "hindi" }
+]

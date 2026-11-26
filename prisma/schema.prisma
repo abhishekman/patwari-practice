@@ -1,0 +1,434 @@
+// Patwari Practice Set — DRAFT schema for approval (Phase 1)
+// Prisma 7 style: connection URLs live in prisma.config.ts, not here.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────── Enums ─────────────
+
+enum Role {
+  STUDENT
+  ADMIN
+}
+
+enum Difficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+
+enum OptionKey {
+  A
+  B
+  C
+  D
+}
+
+enum QuestionStatus {
+  PENDING_REVIEW // freshly extracted, never shown to students
+  NEEDS_CORRECTION // flagged: missing answer, low confidence, "website answer incorrect", etc.
+  APPROVED // live question bank
+  REJECTED
+  ARCHIVED // retired; kept for history
+}
+
+enum SetBucket {
+  ENGLISH
+  MATHEMATICS
+  OTHER
+}
+
+enum PdfStatus {
+  UPLOADED
+  PROCESSING
+  PROCESSED
+  FAILED
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum JobStage {
+  QUEUED
+  EXTRACTING
+  PARSING
+  SAVING
+  DONE
+}
+
+enum PracticeSetStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  SUBMITTED
+}
+
+// ───────────── Users ─────────────
+
+// User / Session / Account / Verification / RateLimit follow Better Auth's
+// required shape (better-auth 1.7). Passwords are hashed by Better Auth and
+// stored on Account (providerId = "credential"), never on User.
+model User {
+  id            String   @id @default(cuid())
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  role          Role     @default(STUDENT) // not settable at sign-up (input: false)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions Session[]
+  accounts Account[]
+
+  attempts          Attempt[]
+  uploadedPdfs      PDFDocument[]
+  reviewedQuestions Question[]         @relation("QuestionReviewer")
+  revisionsAuthored QuestionRevision[]
+  practiceSetsMade  PracticeSet[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  userId    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+// Shared rate-limit counters (works across serverless instances).
+model RateLimit {
+  id          String @id @default(cuid())
+  key         String @unique
+  count       Int
+  lastRequest BigInt
+}
+
+// ───────────── Taxonomy ─────────────
+
+model Subject {
+  id        String    @id @default(cuid())
+  slug      String    @unique // "english", "mathematics", "general-knowledge", "hindi", "reasoning"
+  nameEn    String
+  nameHi    String
+  // Bucket used by the 40/40/40 generator
+  setBucket SetBucket
+  sortOrder Int       @default(0)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  topics    Topic[]
+  questions Question[]
+}
+
+model Topic {
+  id        String   @id @default(cuid())
+  subjectId String
+  slug      String
+  nameEn    String
+  nameHi    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subject   Subject    @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  questions Question[]
+
+  @@unique([subjectId, slug])
+}
+
+// ───────────── Question bank ─────────────
+// Content is bilingual but either language may be absent: the source PDF has
+// Hindi-only (Hindi grammar) and English-only (English grammar) sections.
+// Validation (Zod + service layer) requires at least one complete language.
+
+model Question {
+  id      String         @id @default(cuid())
+  status  QuestionStatus @default(PENDING_REVIEW)
+  version Int            @default(1) // bumped on every approved edit
+
+  subjectId  String?
+  topicId    String?
+  difficulty Difficulty?
+
+  textEn String?
+  textHi String?
+
+  // Null until verified from the source. A question cannot be APPROVED without it.
+  correctOption OptionKey?
+
+  explanationEn String?
+  explanationHi String?
+
+  // Provenance
+  pdfDocumentId        String?
+  pdfPage              Int?
+  sourceQuestionNumber String? // numbering restarts per section, so not unique
+  sourceIndex          Int? // position within the document; makes re-imports idempotent
+  topicLabel           String? // heading printed above the question, e.g. "Correct Average"
+  flags                String[] @default([]) // parser flags, e.g. missing_answer, ocr_uncertain
+  extractionConfidence Float? // 0..1
+  extractionNotes      String? // e.g. "Source flags answer as incorrect"
+  contentHash          String // normalised text hash for duplicate detection
+  duplicateOfId        String?
+
+  reviewedById String?
+  reviewedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  subject     Subject?     @relation(fields: [subjectId], references: [id])
+  topic       Topic?       @relation(fields: [topicId], references: [id])
+  pdfDocument PDFDocument? @relation(fields: [pdfDocumentId], references: [id], onDelete: SetNull)
+  duplicateOf Question?    @relation("Duplicates", fields: [duplicateOfId], references: [id])
+  duplicates  Question[]   @relation("Duplicates")
+  reviewedBy  User?        @relation("QuestionReviewer", fields: [reviewedById], references: [id])
+
+  options          QuestionOption[]
+  revisions        QuestionRevision[]
+  practiceSetItems PracticeSetQuestion[]
+  attemptItems     AttemptQuestion[]
+
+  @@unique([pdfDocumentId, sourceIndex])
+  @@index([status, subjectId])
+  @@index([contentHash])
+  @@index([pdfDocumentId, pdfPage])
+}
+
+model QuestionOption {
+  id         String    @id @default(cuid())
+  questionId String
+  key        OptionKey
+  textEn     String?
+  textHi     String?
+
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([questionId, key])
+}
+
+// Immutable copy of a question each time its version changes.
+model QuestionRevision {
+  id         String   @id @default(cuid())
+  questionId String
+  version    Int
+  snapshot   Json // full question + options + answer + explanations at that version
+  editedById String?
+  createdAt  DateTime @default(now())
+
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  editedBy User?    @relation(fields: [editedById], references: [id])
+
+  @@unique([questionId, version])
+}
+
+// ───────────── Practice sets ─────────────
+
+model PracticeSet {
+  id             String            @id @default(cuid())
+  code           String            @unique // "SET-001"
+  titleEn        String
+  titleHi        String?
+  status         PracticeSetStatus @default(DRAFT)
+  totalQuestions Int               @default(120)
+  createdById    String?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  createdBy User?                 @relation(fields: [createdById], references: [id])
+  questions PracticeSetQuestion[]
+  attempts  Attempt[]
+
+  @@index([status])
+}
+
+model PracticeSetQuestion {
+  id            String @id @default(cuid())
+  practiceSetId String
+  questionId    String
+  position      Int // 1..120
+
+  practiceSet PracticeSet @relation(fields: [practiceSetId], references: [id], onDelete: Cascade)
+  question    Question    @relation(fields: [questionId], references: [id], onDelete: Restrict)
+
+  @@unique([practiceSetId, position])
+  @@unique([practiceSetId, questionId]) // no duplicates within a set
+}
+
+// ───────────── Attempts (historical, immutable after submit) ─────────────
+
+model Attempt {
+  id            String        @id @default(cuid())
+  userId        String
+  practiceSetId String
+  attemptNumber Int // 1, 2, 3… per user per set (retakes)
+  status        AttemptStatus @default(IN_PROGRESS)
+  startedAt     DateTime      @default(now())
+  lastActiveAt  DateTime      @default(now())
+  submittedAt   DateTime?
+
+  // Idempotency: client sends one key per submit; repeats return the stored result
+  submissionKey String? @unique
+
+  // Results (filled once, inside the submit transaction)
+  score            Int?
+  correctCount     Int?
+  incorrectCount   Int?
+  unattemptedCount Int?
+  subjectBreakdown Json? // [{ subject, total, correct, incorrect, unattempted }]
+
+  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  practiceSet PracticeSet       @relation(fields: [practiceSetId], references: [id], onDelete: Restrict)
+  questions   AttemptQuestion[]
+  answers     UserAnswer[]
+
+  @@unique([userId, practiceSetId, attemptNumber])
+  @@index([userId, status])
+}
+
+// Frozen copy of each question as the student saw it. Results never change
+// when an admin later edits the live Question.
+model AttemptQuestion {
+  id              String    @id @default(cuid())
+  attemptId       String
+  questionId      String
+  questionVersion Int
+  position        Int
+  subjectSlug     String
+  snapshot        Json // texts, options, explanations (served only after submit)
+  correctOption   OptionKey // never sent to the client before submission
+
+  attempt  Attempt     @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  question Question    @relation(fields: [questionId], references: [id], onDelete: Restrict)
+  answer   UserAnswer?
+
+  @@unique([attemptId, position])
+  @@unique([attemptId, questionId])
+}
+
+model UserAnswer {
+  id                String     @id @default(cuid())
+  attemptId         String
+  attemptQuestionId String     @unique
+  selectedOption    OptionKey? // null = cleared
+  isCorrect         Boolean? // set only at evaluation
+  clientSeq         BigInt     @default(0) // drops stale autosaves arriving out of order (client sends Date.now()-based values)
+  answeredAt        DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  attempt         Attempt         @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  attemptQuestion AttemptQuestion @relation(fields: [attemptQuestionId], references: [id], onDelete: Cascade)
+
+  @@index([attemptId])
+}
+
+// ───────────── PDF ingestion ─────────────
+
+model PDFDocument {
+  id           String    @id @default(cuid())
+  originalName String
+  storageKey   String    @unique // private bucket object key
+  sha256       String    @unique // same file can't be imported twice
+  sizeBytes    Int
+  pageCount    Int?
+  status       PdfStatus @default(UPLOADED)
+  // Admin-confirmed page ranges → subject, e.g. [{ "from": 2, "to": 880, "subject": "general-knowledge" }]
+  subjectMap   Json?
+  uploadedById String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  uploadedBy User?              @relation(fields: [uploadedById], references: [id])
+  jobs       PDFProcessingJob[]
+  questions  Question[]
+  pages      PdfPageText[]
+}
+
+// Extracted text per page, kept so parsing can be re-run without repeating OCR.
+model PdfPageText {
+  id            String   @id @default(cuid())
+  pdfDocumentId String
+  page          Int
+  lines         Json // [{ column, y, text, ocr, unreliable }]
+  createdAt     DateTime @default(now())
+
+  pdfDocument PDFDocument @relation(fields: [pdfDocumentId], references: [id], onDelete: Cascade)
+
+  @@unique([pdfDocumentId, page])
+}
+
+model PDFProcessingJob {
+  id               String    @id @default(cuid())
+  pdfDocumentId    String
+  status           JobStatus @default(QUEUED)
+  stage            JobStage  @default(QUEUED)
+  attemptNo        Int       @default(1) // increments on retry
+  externalRunId    String? // background job service run id
+  pagesTotal       Int?
+  pagesProcessed   Int       @default(0)
+  questionsFound   Int       @default(0)
+  questionsFlagged Int       @default(0)
+  duplicatesFound  Int       @default(0)
+  errors           Json? // [{ page, message }]
+  startedAt        DateTime?
+  finishedAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  pdfDocument PDFDocument @relation(fields: [pdfDocumentId], references: [id], onDelete: Cascade)
+
+  @@index([pdfDocumentId, status])
+}
